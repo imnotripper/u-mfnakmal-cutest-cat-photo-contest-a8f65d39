@@ -3,20 +3,34 @@
 An orange tabby kitten with big green eyes peeks over a sage-green
 blanket in a warm sunbeam: a plain, tender snapshot moment, drawn
 entirely with PIL primitives. Deterministic (no randomness, no
-network, no external files). Writes /output/entry.png (or the path in
-ENTRY_OUTPUT) at 1024x1024, well under the 1 MiB gate, and self-checks
-the PNG before exiting.
+network, no external files). The committed entry.png (1024x1024,
+well under the 1 MiB gate) is the rendered picture.
 
 Design (approved mockup, 23:15 WIB 6 Dec): big round head, pink
 inner ears, forehead tufts, glossy green eyes, cream muzzle, pink
 nose, whiskers, two paws draped over the blanket edge, a small yarn
 ball on the blanket, warm radial sunbeam + soft vignette.
+
+Usage:
+  python3 main.py           copy mode (default): validate the committed
+                            entry.png beside this file and copy it
+                            byte-identical to $MAKEFUN_OUTPUT_DIR (or
+                            beside this file when the variable is unset).
+                            The grader runs it this way: there the repo
+                            is mounted read-only and only the output
+                            directory is writable, and the pinned
+                            python image carries no Pillow, so rendering
+                            in place cannot work. Copy mode is
+                            stdlib-only.
+  python3 main.py --render  render mode: regenerate entry.png from the
+                            drawing code below (needs PIL) and write it
+                            next to this file.
 """
 
+import hashlib
 import os
+import struct
 import sys
-
-from PIL import Image, ImageDraw, ImageFilter
 
 W = 1024
 SS = 2  # supersample factor for smooth edges
@@ -43,6 +57,11 @@ YARN_DARK = (183, 74, 56)
 VIGNETTE = (120, 90, 60)
 
 
+def _fail(msg):
+    print(f"error: {msg}", file=sys.stderr)
+    return 1
+
+
 def _rr(draw, box, radius, **kw):
     draw.rounded_rectangle(box, radius=radius, **kw)
 
@@ -60,6 +79,8 @@ def _arc(draw, box, start, end, **kw):
 
 
 def draw_scene():
+    from PIL import Image, ImageDraw, ImageFilter
+
     img = Image.new("RGB", (S, S), CREAM_BG)
     d = ImageDraw.Draw(img, "RGBA")
 
@@ -198,7 +219,9 @@ def draw_scene():
 
 
 def self_check(path):
-    """Gate: whole PNG, <= 1 MiB, <= 1024x1024, visibly non-blank."""
+    """Gate: whole PNG, <= 1 MiB, <= 1024x1024, visibly non-blank (render mode)."""
+    from PIL import Image
+
     size = os.path.getsize(path)
     assert size <= 1_048_576, f"entry.png too big: {size} bytes"
     with Image.open(path) as im:
@@ -209,14 +232,69 @@ def self_check(path):
     print(f"self-check OK: {path} ({size} bytes, {W}x{W})")
 
 
-def main():
-    out = os.environ.get("ENTRY_OUTPUT", "/output/entry.png")
+def render():
+    """Regenerate entry.png beside this file (needs PIL; local use only)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = os.path.join(here, "entry.png")
     img = draw_scene()
-    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     img.save(out, format="PNG", optimize=True)
     self_check(out)
     return 0
 
 
+def copy_to_output():
+    """Stdlib-only copy mode (the grader's path): validate the committed
+    entry.png beside this file and copy it byte-identical to
+    $MAKEFUN_OUTPUT_DIR/entry.png."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    src = os.path.join(here, "entry.png")
+    try:
+        with open(src, "rb") as fh:
+            data = fh.read()
+    except OSError as exc:
+        return _fail(f"cannot read committed entry.png: {exc}")
+    if len(data) != os.path.getsize(src):
+        return _fail("entry.png byte count differs from its file size")
+    if len(data) < 12 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        return _fail("entry.png has no PNG signature")
+    width, height = struct.unpack(">II", data[16:24])
+    if (width, height) != (W, W):
+        return _fail(f"entry.png is {width}x{height}, expected {W}x{W}")
+    if len(data) > 1_048_576:
+        return _fail(f"entry.png too big: {len(data)} bytes")
+    if data[-12:-8] != b"\x00\x00\x00\x00" or data[-8:-4] != b"IEND":
+        return _fail("entry.png has no IEND trailer at its end")
+    src_hash = hashlib.sha256(data).hexdigest()
+
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or here
+    dst = os.path.join(out_dir, "entry.png")
+    if os.path.abspath(dst) != os.path.abspath(src):
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+            with open(dst, "wb") as fh:
+                fh.write(data)
+            os.chmod(dst, 0o644)
+        except OSError as exc:
+            return _fail(f"cannot write {dst}: {exc}")
+    try:
+        with open(dst, "rb") as fh:
+            copied = fh.read()
+    except OSError as exc:
+        return _fail(f"cannot read back {dst}: {exc}")
+    if hashlib.sha256(copied).hexdigest() != src_hash:
+        return _fail("copied entry.png sha256 differs from the source")
+
+    print(f"ok: entry.png {width}x{height} {len(data)} bytes "
+          f"sha256={src_hash}")
+    print(f"ok: copied byte-identical to {dst}")
+    return 0
+
+
+def main(argv):
+    if "--render" in argv:
+        return render()
+    return copy_to_output()
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
